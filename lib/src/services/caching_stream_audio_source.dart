@@ -22,6 +22,12 @@ class CachingStreamAudioSource extends StreamAudioSource {
     final client = HttpClient();
     final request = await client.getUrl(uri);
 
+    // Some servers (e.g. Kikoeru with enableGzip enabled) compress .opus
+    // responses because they are served as application/octet-stream. That
+    // turns the response into chunked transfer without Content-Length, which
+    // makes Ogg/Opus unseekable in ExoPlayer. Opt out of compression here.
+    request.headers.set(HttpHeaders.acceptEncodingHeader, 'identity');
+
     if (resolvedStart != 0 || end != null) {
       final endInclusive = end != null ? end - 1 : null;
       final rangeHeader = endInclusive != null
@@ -46,7 +52,12 @@ class CachingStreamAudioSource extends StreamAudioSource {
       );
     }
 
-    final totalLength = _parseSourceLength(response.headers, resolvedStart);
+    var totalLength = _parseSourceLength(response.headers, resolvedStart);
+    if (totalLength == null) {
+      // Fall back to a HEAD request for servers that omit Content-Length or
+      // Content-Range on the streaming response.
+      totalLength = await _probeSourceLength();
+    }
     final responseLength = response.contentLength >= 0
         ? response.contentLength
         : (totalLength != null ? totalLength - resolvedStart : null);
@@ -82,10 +93,12 @@ class CachingStreamAudioSource extends StreamAudioSource {
     }
 
     final raf = await tempFile.open(mode: FileMode.writeOnlyAppend);
+    int bytesWritten = 0;
 
     () async {
       try {
         await for (final chunk in response) {
+          bytesWritten += chunk.length;
           controller.add(chunk);
           await raf.writeFrom(chunk);
         }
@@ -101,6 +114,13 @@ class CachingStreamAudioSource extends StreamAudioSource {
           if (!finalized) {
             await CacheService.resetAudioCachePartial(hash);
           }
+        } else if (resolvedStart == 0) {
+          // Preserve the previous fallback: if the server never reported a
+          // total length, finalize from the number of bytes actually written.
+          await CacheService.finalizeAudioCacheFile(
+            hash,
+            expectedSize: existingLength + bytesWritten,
+          );
         }
       } catch (error, stackTrace) {
         await raf.close();
@@ -119,6 +139,38 @@ class CachingStreamAudioSource extends StreamAudioSource {
       stream: controller.stream,
       contentType: contentType ?? 'application/octet-stream',
     );
+  }
+
+  Future<int?> _probeSourceLength() async {
+    final client = HttpClient();
+    try {
+      final request = await client.headUrl(uri);
+      request.headers.set(HttpHeaders.acceptEncodingHeader, 'identity');
+      final cookieHeaders = StorageService.serverCookieHeaders;
+      if (cookieHeaders.containsKey('Cookie')) {
+        request.headers.add(HttpHeaders.cookieHeader, cookieHeaders['Cookie']!);
+      }
+      final response = await request.close();
+      await response.drain<void>();
+      if (response.statusCode >= 400) return null;
+
+      final contentRange = response.headers.value(
+        HttpHeaders.contentRangeHeader,
+      );
+      if (contentRange != null) {
+        final match = RegExp(r'bytes \d+-\d+/(\d+)').firstMatch(contentRange);
+        if (match != null) {
+          return int.tryParse(match.group(1)!);
+        }
+      }
+
+      final length = response.contentLength;
+      return length >= 0 ? length : null;
+    } catch (_) {
+      return null;
+    } finally {
+      client.close(force: true);
+    }
   }
 
   int? _parseSourceLength(HttpHeaders headers, int start) {

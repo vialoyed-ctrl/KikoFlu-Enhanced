@@ -282,6 +282,7 @@ class CacheService {
         url,
         tempFile.path,
         cancelToken: cancelToken,
+        options: Options(headers: {'Accept-Encoding': 'identity'}),
       );
 
       final responseLength = int.tryParse(
@@ -437,7 +438,11 @@ class CacheService {
       // 配置服务器Cookie（如果存在）
       dio.options.headers.addAll(StorageService.serverCookieHeaders);
 
-      await dio.download(url, filePath);
+      await dio.download(
+        url,
+        filePath,
+        options: Options(headers: {'Accept-Encoding': 'identity'}),
+      );
 
       // 保存缓存元数据
       final prefs = await StorageService.getPrefs();
